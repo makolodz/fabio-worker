@@ -1,0 +1,23 @@
+{
+  "name": "fabio-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "worker": "tsx src/worker.ts",
+    "emulator": "tsx src/emulator.ts",
+    "cmd": "tsx scripts/cmd.ts",
+    "demo:print": "tsx scripts/demo-print.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/logic.test.ts"
+  },
+  "dependencies": {
+    "aedes": "^1.2.0",
+    "dotenv": "^18.0.10",
+    "mqtt": "^5.16.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0"
+  }
+}
