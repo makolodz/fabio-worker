@@ -68,22 +68,6 @@ export function stateFromPower(powerW: number, runningW: number): "free" | "runn
   return powerW >= runningW ? "running" : "free";
 }
 
-export type PrinterReport = { state: "running" | "finish" | "failed" | "idle"; pct: number | null };
-
-/** Rapport d'imprimante au format Bambu Lab (`print.gcode_state`, `print.mc_percent`). À vérifier sur la vraie imprimante. */
-export function parsePrinterReport(p: Record<string, unknown>): PrinterReport | null {
-  const print = p.print;
-  if (typeof print !== "object" || print === null) return null;
-  const r = print as Record<string, unknown>;
-  if (typeof r.gcode_state !== "string") return null;
-  const g = r.gcode_state.toUpperCase();
-  const pct = num(r.mc_percent);
-  if (g === "RUNNING" || g === "PREPARE" || g === "PAUSE") return { state: "running", pct };
-  if (g === "FINISH") return { state: "finish", pct: 100 };
-  if (g === "FAILED") return { state: "failed", pct };
-  return { state: "idle", pct };
-}
-
 /** Évite de renvoyer la même alerte en rafale : une alerte par clé et par fenêtre. */
 export class Cooldown {
   private last = new Map<string, number>();

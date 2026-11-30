@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Cooldown, exceeds, extractReading, parsePrinterReport, plugState, r1ShouldAlert, stateFromPower } from "./logic.ts";
+import { Cooldown, exceeds, extractReading, plugState, r1ShouldAlert, stateFromPower } from "./logic.ts";
 
 test("lecture des payloads", () => {
   assert.deepEqual(extractReading("power", { power: 180.5 }), { value: 180.5, unit: "W" });
@@ -19,12 +19,6 @@ test("seuils et état de machine", () => {
   assert.equal(exceeds({ comparator: "lt", limitValue: 1 }, 0), true);
   assert.equal(stateFromPower(2, 30), "free");
   assert.equal(stateFromPower(30, 30), "running");
-});
-
-test("rapport imprimante", () => {
-  assert.deepEqual(parsePrinterReport({ print: { gcode_state: "RUNNING", mc_percent: 42 } }), { state: "running", pct: 42 });
-  assert.deepEqual(parsePrinterReport({ print: { gcode_state: "FINISH" } }), { state: "finish", pct: 100 });
-  assert.equal(parsePrinterReport({ foo: 1 }), null);
 });
 
 test("R1 : alerte seulement si la présence est connue et absente assez longtemps", () => {

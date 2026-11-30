@@ -1,5 +1,4 @@
-// Worker Fabio : lit les capteurs (Zigbee2MQTT) et l'imprimante (MQTT Bambu Lab), applique
-// les règles de sécurité R1 à R4 SANS IA, et rapporte à l'API du back-office.
+// Worker Fabio : lit les capteurs (Zigbee2MQTT), applique les règles de sécurité R1 et R3 SANS IA, et rapporte à l'API du back-office.
 //
 //   pnpm worker         (broker réel ou émulé : MQTT_URL)
 //
@@ -13,7 +12,6 @@ import {
   Cooldown,
   exceeds,
   extractReading,
-  parsePrinterReport,
   plugState,
   r1ShouldAlert,
   stateFromPower,
@@ -32,9 +30,6 @@ const RUNNING_W = Number(env("RUNNING_W", "30"));
 const ABSENT_AFTER_MS = Number(env("PRESENCE_ABSENT_S", "300")) * 1000;
 const STALE_MS = Number(env("STALE_S", "120")) * 1000;
 const cooldown = new Cooldown(Number(env("ALERT_COOLDOWN_S", "600")) * 1000);
-const PRINTER_PLUG_TOPIC = env("PRINTER_PLUG_TOPIC", "zigbee2mqtt/prise-imprimante")!;
-const PRINTER_REPORT_TOPIC = env("PRINTER_REPORT_TOPIC", "device/+/report")!;
-const PRINTER_REQUEST_TOPIC = env("PRINTER_REQUEST_TOPIC", "device/SIM-PRINTER/request")!;
 const CACHE_FILE = "cache/config.json";
 
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
@@ -100,7 +95,6 @@ function subscribeSensors() {
 client.on("connect", () => {
   log("MQTT connecté", MQTT_URL, SIMULATED ? "(données marquées simulées)" : "");
   subscribed.clear();
-  client.subscribe(PRINTER_REPORT_TOPIC, { qos: 1 });
   client.publish("fabio/worker/status", JSON.stringify({ online: true }), { qos: 1, retain: true });
   subscribeSensors();
 });
@@ -117,13 +111,8 @@ const plugs = new Map<string, Plug>(); // clé = sensorId d'une prise (kind powe
 const lastMeasurePost = new Map<string, number>();
 const lastValueByS = new Map<string, number>();
 let presence = { present: true, known: false, lastSeen: 0, absentSince: null as number | null };
-let activeJob: { id: string; machineId: string; lastPct: number } | null = null;
-let printerWasRunning = false;
-const handledJobs = new Set<string>();
 
 const sensorByTopic = (t: string) => config.sensors.find((s) => s.mqttTopic === t);
-const printerPlugSensor = () => config.sensors.find((s) => s.kind === "power" && s.mqttTopic === PRINTER_PLUG_TOPIC);
-const printerMachineId = () => printerPlugSensor()?.machineId ?? null;
 
 // ---------- actions ----------
 async function postAlert(thresholdId: string, value: number, why: string) {
@@ -133,7 +122,7 @@ async function postAlert(thresholdId: string, value: number, why: string) {
 }
 
 /** Coupe la prise d'une machine (état sûr = coupé). Ne rallume jamais. */
-async function cutPlug(machineId: string, reason: "fin_impression" | "temperature") {
+async function cutPlug(machineId: string, reason: "temperature") {
   const plug = config.sensors.find((s) => s.kind === "power" && s.machineId === machineId);
   if (!plug) return log("coupure impossible : pas de prise connue pour", machineId);
   if (!cooldown.try(`cut:${machineId}`, Date.now())) return;
@@ -202,71 +191,6 @@ async function onSensorMessage(sensor: Sensor, payload: Record<string, unknown>)
   }
 }
 
-// ---------- imprimante (R2, avancement) ----------
-async function onPrinterReport(payload: Record<string, unknown>) {
-  const r = parsePrinterReport(payload);
-  if (!r) return;
-  const machineId = printerMachineId();
-  if (r.state === "running") {
-    printerWasRunning = true;
-    if (activeJob && r.pct !== null && Math.abs(r.pct - activeJob.lastPct) >= 1) {
-      activeJob.lastPct = r.pct;
-      await api("/api/ingest/print-job", "POST", {
-        jobId: activeJob.id,
-        status: "printing",
-        progressPct: r.pct,
-        simulated: SIMULATED,
-      });
-    }
-  } else if ((r.state === "finish" || r.state === "failed") && printerWasRunning) {
-    printerWasRunning = false;
-    if (activeJob) {
-      await api("/api/ingest/print-job", "POST", {
-        jobId: activeJob.id,
-        status: r.state === "finish" ? "finished" : "failed",
-        progressPct: r.pct ?? undefined,
-        simulated: SIMULATED,
-      });
-      activeJob = null;
-    }
-    // R2 : fin d'impression -> coupure de la prise.
-    if (machineId) await cutPlug(machineId, "fin_impression");
-  }
-}
-
-// ---------- lancement à distance (R4) ----------
-async function pollPrintJobs() {
-  const jobs = (await api("/api/worker/print-jobs")) as
-    | { id: string; machineId: string }[]
-    | null;
-  if (!jobs) return;
-  const machineId = printerMachineId();
-  const sensor = printerPlugSensor();
-  const plug = sensor ? plugs.get(sensor.id) : undefined;
-  for (const job of jobs) {
-    if (handledJobs.has(job.id)) continue;
-    handledJobs.add(job.id);
-    // R4 (revérifiée côté worker) : bonne imprimante, prise alimentée, mesure fraîche, imprimante libre.
-    const fresh = plug && Date.now() - plug.lastSeen < STALE_MS;
-    const ok = machineId === job.machineId && !activeJob && fresh && plug.on !== false && plug.state === "free";
-    if (!ok) {
-      log("R4 : lancement refusé pour", job.id);
-      await api("/api/ingest/print-job", "POST", { jobId: job.id, status: "failed", simulated: SIMULATED });
-      continue;
-    }
-    log("R4 : lancement de", job.id);
-    // Émulation : la vraie commande Bambu (fichier déjà sur l'imprimante) reste à écrire avec l'imprimante.
-    client.publish(PRINTER_REQUEST_TOPIC, JSON.stringify({ fabio: "start_print", jobId: job.id }), { qos: 1 });
-    activeJob = { id: job.id, machineId: job.machineId, lastPct: 0 };
-    await api("/api/ingest/print-job", "POST", {
-      jobId: job.id,
-      status: "printing",
-      progressPct: 0,
-      simulated: SIMULATED,
-    });
-  }
-}
-
 // ---------- tâches périodiques ----------
 async function tick() {
   const now = Date.now();
@@ -307,7 +231,6 @@ client.on("message", (topic, buf) => {
     return;
   }
   if (typeof payload !== "object" || payload === null) return;
-  if (topic.startsWith("device/") && topic.endsWith("/report")) return void onPrinterReport(payload);
   const sensor = sensorByTopic(topic);
   if (sensor) void onSensorMessage(sensor, payload);
 });
@@ -315,5 +238,4 @@ client.on("message", (topic, buf) => {
 await loadConfig();
 setInterval(() => void loadConfig(), 60_000);
 setInterval(() => void tick(), 5_000);
-setInterval(() => void pollPrintJobs(), 5_000);
 log("worker démarré");
