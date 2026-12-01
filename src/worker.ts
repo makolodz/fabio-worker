@@ -2,13 +2,21 @@
 //
 //   pnpm worker         (broker réel ou émulé : MQTT_URL)
 //
-// Règles : la config (capteurs, seuils) est mise en cache sur disque ; si l'API est
-// injoignable, la sécurité continue de tourner avec le cache. Le worker ne coupe qu'en
-// mode « sûr » (OFF) ; il ne rallume jamais une prise.
+// Règles : la config (capteurs, seuils, fermeture) est mise en cache sur disque ; si l'API est
+// injoignable, la sécurité et la fermeture planifiée continuent avec le cache, et les événements
+// sont mis en file puis renvoyés. Automatiquement, le worker ne fait que couper (OFF) ; il
+// n'allume une prise que sur ordre explicite du fabmanager.
 import "dotenv/config";
 import mqtt from "mqtt";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import {
+  capabilitiesFromExposes,
+  closureDue,
+  closurePlan,
+  localDay,
+  normalizeReadings,
+  type Capability,
+  type Closure,
   Cooldown,
   exceeds,
   extractReading,
@@ -31,25 +39,87 @@ const ABSENT_AFTER_MS = Number(env("PRESENCE_ABSENT_S", "300")) * 1000;
 const STALE_MS = Number(env("STALE_S", "120")) * 1000;
 const cooldown = new Cooldown(Number(env("ALERT_COOLDOWN_S", "600")) * 1000);
 const CACHE_FILE = "cache/config.json";
+const QUEUE_FILE = "cache/queue.json";
+const CLOSURE_FILE = "cache/closure.json";
+const QUEUE_MAX = 5000;
 
 const log = (...a: unknown[]) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 // ---------- API ----------
+// Le terminal s'authentifie avec son jeton propre (WORKER_API_TOKEN).
 async function api(path: string, method: "GET" | "POST" = "GET", body?: unknown): Promise<unknown | null> {
+  const r = await call(path, method, body);
+  return r.ok ? r.data : null;
+}
+
+async function call(path: string, method: "GET" | "POST", body?: unknown): Promise<{ ok: boolean; retry: boolean; data: unknown }> {
   try {
     const res = await fetch(`${API_URL}${path}`, {
       method,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
     });
     if (!res.ok) {
       log("API", method, path, res.status, (await res.text()).slice(0, 120));
-      return null;
+      // 5xx : serveur en difficulté, on réessaiera. 4xx : donnée refusée, inutile de réessayer.
+      return { ok: false, retry: res.status >= 500, data: null };
     }
-    return res.status === 204 ? {} : await res.json();
+    return { ok: true, retry: false, data: res.status === 204 ? {} : await res.json() };
   } catch (e) {
     log("API injoignable", path, (e as Error).message);
-    return null;
+    return { ok: false, retry: true, data: null };
+  }
+}
+
+// ---------- file locale (coupure réseau) ----------
+// Les événements non transmis sont gardés sur disque, dans l'ordre, avec leur horodatage
+// d'origine, puis renvoyés au retour de la connexion : rien n'est perdu si le Wi-Fi coupe.
+type Queued = { path: string; body: Record<string, unknown> };
+let queue: Queued[] = [];
+try {
+  queue = JSON.parse(readFileSync(QUEUE_FILE, "utf8"));
+} catch {
+  queue = [];
+}
+const saveQueue = () => {
+  mkdirSync("cache", { recursive: true });
+  writeFileSync(QUEUE_FILE, JSON.stringify(queue));
+};
+
+/** Envoi d'un événement au back-office ; mis en file si l'API est injoignable. */
+async function ingest(path: string, body: Record<string, unknown>) {
+  const stamped = { at: new Date().toISOString(), ...body };
+  if (queue.length > 0) {
+    // Déjà des événements en attente : on garde l'ordre.
+    queue.push({ path, body: stamped });
+    if (queue.length > QUEUE_MAX) queue.shift();
+    saveQueue();
+    return;
+  }
+  const r = await call(path, "POST", stamped);
+  if (!r.ok && r.retry) {
+    queue.push({ path, body: stamped });
+    saveQueue();
+    log("mis en file", path, `(${queue.length} en attente)`);
+  }
+}
+
+let flushing = false;
+async function flushQueue() {
+  if (flushing || queue.length === 0) return;
+  flushing = true;
+  try {
+    while (queue.length) {
+      const item = queue[0];
+      const r = await call(item.path, "POST", item.body);
+      if (!r.ok && r.retry) break; // toujours injoignable
+      queue.shift();
+    }
+    saveQueue();
+    if (queue.length === 0) log("file vidée : tout a été renvoyé");
+  } finally {
+    flushing = false;
   }
 }
 
@@ -86,6 +156,9 @@ const client = mqtt.connect(MQTT_URL, {
 const subscribed = new Set<string>();
 function subscribeSensors() {
   for (const s of config.sensors) {
+    // Les topics « zigbee2mqtt/<nom> » sont déjà couverts par l'abonnement zigbee2mqtt/+
+    // (s'abonner deux fois ferait traiter chaque message en double).
+    if (/^zigbee2mqtt\/[^/]+$/.test(s.mqttTopic)) continue;
     if (!subscribed.has(s.mqttTopic)) {
       subscribed.add(s.mqttTopic);
       client.subscribe(s.mqttTopic, { qos: 1 });
@@ -97,6 +170,8 @@ client.on("connect", () => {
   subscribed.clear();
   client.publish("fabio/worker/status", JSON.stringify({ online: true }), { qos: 1, retain: true });
   subscribeSensors();
+  // Liste des appareils et de leurs capacités (message retenu par Zigbee2MQTT) + tous les messages.
+  client.subscribe(["zigbee2mqtt/bridge/devices", "zigbee2mqtt/+"], { qos: 1 });
 });
 client.on("error", (e) => log("MQTT erreur", e.message));
 
@@ -118,26 +193,38 @@ const sensorByTopic = (t: string) => config.sensors.find((s) => s.mqttTopic === 
 async function postAlert(thresholdId: string, value: number, why: string) {
   if (!cooldown.try(`alert:${thresholdId}`, Date.now())) return;
   log("ALERTE", why, value);
-  await api("/api/ingest/alert", "POST", { thresholdId, value });
+  await ingest("/api/ingest/alert", { thresholdId, value });
 }
 
-/** Coupe la prise d'une machine (état sûr = coupé). Ne rallume jamais. */
-async function cutPlug(machineId: string, reason: "temperature") {
+/** Coupe la prise d'une machine (état sûr = coupé). Seule action automatique de sécurité. */
+async function cutPlug(machineId: string, reason: "temperature" | "fermeture") {
   const plug = config.sensors.find((s) => s.kind === "power" && s.machineId === machineId);
   if (!plug) return log("coupure impossible : pas de prise connue pour", machineId);
-  if (!cooldown.try(`cut:${machineId}`, Date.now())) return;
+  if (!cooldown.try(`cut:${machineId}:${reason}`, Date.now())) return;
   log("COUPURE prise", plug.mqttTopic, reason);
   client.publish(`${plug.mqttTopic}/set`, JSON.stringify({ state: "OFF" }), { qos: 1 });
-  await api("/api/ingest/relay-event", "POST", { machineId, action: "off", reason });
+  await ingest("/api/ingest/relay-event", { machineId, action: "off", reason });
+}
+
+/** Ordre manuel du fabmanager (appli / back-office) : allumer ou éteindre une prise. */
+async function setPlug(machineId: string, on: boolean): Promise<string | null> {
+  const plug = config.sensors.find((s) => s.kind === "power" && s.machineId === machineId);
+  if (!plug) return "Aucune prise connue pour cette machine";
+  log(on ? "ALLUMAGE" : "EXTINCTION", "prise", plug.mqttTopic, "(fabmanager)");
+  client.publish(`${plug.mqttTopic}/set`, JSON.stringify({ state: on ? "ON" : "OFF" }), { qos: 1 });
+  if (!on) closureWaiting.delete(plug.id);
+  await ingest("/api/ingest/relay-event", { machineId, action: on ? "on" : "off", reason: "fabmanager" });
+  return null;
 }
 
 async function postMachineState(sensor: Sensor, plug: Plug, powerW: number | null) {
   if (!sensor.machineId) return;
   plug.lastPost = Date.now();
-  await api("/api/ingest/machine-state", "POST", {
+  await ingest("/api/ingest/machine-state", {
     machineId: sensor.machineId,
     state: plug.state,
     powerW,
+    plugOn: plug.on,
     simulated: SIMULATED,
   });
 }
@@ -152,12 +239,19 @@ async function onSensorMessage(sensor: Sensor, payload: Record<string, unknown>)
     plugs.set(sensor.id, plug);
     plug.lastSeen = now;
     const st = plugState(payload);
+    const wasOn = plug.on;
     if (st) plug.on = st === "on";
     if (reading) {
       const next = plug.on === false ? "free" : stateFromPower(reading.value, RUNNING_W);
-      const changed = next !== plug.state;
+      // Retour d'état : un changement du relais est remonté tout de suite.
+      const changed = next !== plug.state || wasOn !== plug.on;
       plug.state = next;
       if (changed || now - plug.lastPost > 30_000) await postMachineState(sensor, plug, reading.value);
+      // Fermeture planifiée en attente : la machine vient de s'arrêter, on coupe.
+      if (closureWaiting.has(sensor.id) && next !== "running" && sensor.machineId) {
+        closureWaiting.delete(sensor.id);
+        await cutPlug(sensor.machineId, "fermeture");
+      }
     }
   }
 
@@ -176,7 +270,7 @@ async function onSensorMessage(sensor: Sensor, payload: Record<string, unknown>)
   if (now - last > 10_000 || (sensor.kind === "presence" && lastValue !== reading.value)) {
     lastMeasurePost.set(sensor.id, now);
     lastValueByS.set(sensor.id, reading.value);
-    await api("/api/ingest/measurement", "POST", { sensorId: sensor.id, ...reading, simulated: SIMULATED });
+    await ingest("/api/ingest/measurement", { sensorId: sensor.id, ...reading, simulated: SIMULATED });
   }
 
   // La présence est jugée par R1 (durée d'absence), pas à chaque message.
@@ -191,8 +285,102 @@ async function onSensorMessage(sensor: Sensor, payload: Record<string, unknown>)
   }
 }
 
+// ---------- fermeture planifiée ----------
+// Réglée dans le back-office, gardée en cache : elle s'applique même sans Internet.
+let closure: Closure | null = null;
+let closureLastDay: string | null = null;
+const closureWaiting = new Set<string>(); // prises de machines qui tournaient à l'heure de fermeture
+try {
+  const c = JSON.parse(readFileSync(CLOSURE_FILE, "utf8"));
+  closure = c.closure ?? null;
+  closureLastDay = c.lastDay ?? null;
+} catch {
+  /* pas encore de fermeture en cache */
+}
+const saveClosure = () => {
+  mkdirSync("cache", { recursive: true });
+  writeFileSync(CLOSURE_FILE, JSON.stringify({ closure, lastDay: closureLastDay }));
+};
+
+async function runClosureIfDue() {
+  const now = new Date();
+  if (!closureDue(closure, now, closureLastDay)) return;
+  closureLastDay = localDay(now);
+  saveClosure();
+  const power = config.sensors.filter((s) => s.kind === "power" && s.machineId);
+  const plan = closurePlan(
+    power.map((s) => {
+      const p = plugs.get(s.id);
+      return { id: s.id, on: p?.on ?? null, state: p?.state ?? "unknown" };
+    }),
+  );
+  log("FERMETURE planifiée :", plan.cutNow.length, "prise(s) coupée(s),", plan.waitFor.length, "en attente (machine en marche)");
+  for (const id of plan.cutNow) {
+    const s = power.find((x) => x.id === id);
+    if (s?.machineId) await cutPlug(s.machineId, "fermeture");
+  }
+  for (const id of plan.waitFor) closureWaiting.add(id);
+}
+
+// ---------- ordres du back-office ----------
+type Command = { id: string; kind: string; machineId: string | null; payload: Record<string, unknown> };
+async function pollCommands() {
+  const list = (await api("/api/worker/commands")) as Command[] | null;
+  for (const c of list ?? []) {
+    let error: string | null = null;
+    if (c.kind === "plug_set" && c.machineId) {
+      error = await setPlug(c.machineId, c.payload.on === true);
+    } else if (c.kind === "permit_join") {
+      // Zigbee2MQTT 2.x : ouvre l'appairage pour la durée demandée.
+      client.publish("zigbee2mqtt/bridge/request/permit_join", JSON.stringify({ time: Number(c.payload.time) || 120 }));
+      log("APPAIRAGE ouvert", c.payload.time, "s");
+    } else {
+      error = `Ordre inconnu : ${c.kind}`;
+    }
+    await api(`/api/worker/commands/${c.id}`, "POST", error ? { status: "failed", result: error } : { status: "done" });
+  }
+}
+
+// ---------- appareils Zigbee détectés (prise en charge générique) ----------
+const devices = new Map<string, { model: string | null; capabilities: Capability[]; readings: Record<string, unknown>; lastSeen: number }>();
+
+function onBridgeDevices(list: unknown) {
+  if (!Array.isArray(list)) return;
+  for (const d of list as { friendly_name?: string; type?: string; definition?: { model?: string; exposes?: unknown } }[]) {
+    if (!d.friendly_name || d.type === "Coordinator") continue;
+    const prev = devices.get(d.friendly_name);
+    devices.set(d.friendly_name, {
+      model: d.definition?.model ?? null,
+      capabilities: capabilitiesFromExposes(d.definition?.exposes),
+      readings: prev?.readings ?? {},
+      lastSeen: prev?.lastSeen ?? 0,
+    });
+  }
+  log("appareils Zigbee connus :", devices.size);
+}
+
+async function heartbeat() {
+  const r = (await api("/api/worker/heartbeat", "POST", {
+    queued: queue.length,
+    devices: [...devices].map(([name, d]) => ({
+      name,
+      topic: `zigbee2mqtt/${name}`,
+      model: d.model,
+      capabilities: d.capabilities,
+      readings: d.readings,
+      lastSeen: d.lastSeen ? new Date(d.lastSeen).toISOString() : null,
+    })),
+  })) as { closure?: Closure } | null;
+  if (r?.closure) {
+    closure = r.closure;
+    saveClosure();
+  }
+  if (r) await flushQueue();
+}
+
 // ---------- tâches périodiques ----------
 async function tick() {
+  await runClosureIfDue();
   const now = Date.now();
   // Capteur de prise muet -> machine « inconnue » (jamais « libre » par défaut).
   for (const s of config.sensors.filter((s) => s.kind === "power")) {
@@ -224,18 +412,30 @@ async function tick() {
 }
 
 client.on("message", (topic, buf) => {
-  let payload: Record<string, unknown>;
+  let payload: unknown;
   try {
     payload = JSON.parse(buf.toString());
   } catch {
     return;
   }
-  if (typeof payload !== "object" || payload === null) return;
+  if (topic === "zigbee2mqtt/bridge/devices") return onBridgeDevices(payload);
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return;
+  const obj = payload as Record<string, unknown>;
+  // Tout appareil : lecture normalisée d'après ses capacités (capteur inconnu compris).
+  const name = topic.startsWith("zigbee2mqtt/") ? topic.slice("zigbee2mqtt/".length) : null;
+  const dev = name ? devices.get(name) : undefined;
+  if (dev) {
+    dev.readings = normalizeReadings(obj, dev.capabilities);
+    dev.lastSeen = Date.now();
+  }
   const sensor = sensorByTopic(topic);
-  if (sensor) void onSensorMessage(sensor, payload);
+  if (sensor) void onSensorMessage(sensor, obj);
 });
 
 await loadConfig();
 setInterval(() => void loadConfig(), 60_000);
 setInterval(() => void tick(), 5_000);
+setInterval(() => void pollCommands(), 3_000);
+setInterval(() => void heartbeat(), 30_000);
+void heartbeat();
 log("worker démarré");

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Cooldown, exceeds, extractReading, plugState, r1ShouldAlert, stateFromPower } from "./logic.ts";
+import { capabilitiesFromExposes, closureDue, closurePlan, Cooldown, exceeds, extractReading, localDay, normalizeReadings, plugState, r1ShouldAlert, stateFromPower } from "./logic.ts";
 
 test("lecture des payloads", () => {
   assert.deepEqual(extractReading("power", { power: 180.5 }), { value: 180.5, unit: "W" });
@@ -36,4 +36,40 @@ test("cooldown", () => {
   assert.equal(c.try("a", 500), false);
   assert.equal(c.try("b", 500), true);
   assert.equal(c.try("a", 1000), true);
+});
+
+test("fermeture planifiée : une fois par jour, après l'heure", () => {
+  const c = { enabled: true, time: "22:00" };
+  const at = (h: number, m: number) => new Date(2026, 11, 2, h, m);
+  assert.equal(closureDue(c, at(21, 59), null), false);
+  assert.equal(closureDue(c, at(22, 0), null), true);
+  assert.equal(closureDue(c, at(23, 30), localDay(at(22, 0))), false); // déjà faite aujourd'hui
+  assert.equal(closureDue({ ...c, enabled: false }, at(23, 0), null), false);
+  assert.equal(closureDue(null, at(23, 0), null), false);
+});
+
+test("fermeture planifiée : on ne coupe pas une machine qui tourne", () => {
+  const plan = closurePlan([
+    { id: "a", on: true, state: "free" },
+    { id: "b", on: true, state: "running" },
+    { id: "c", on: false, state: "free" },
+    { id: "d", on: null, state: "unknown" },
+  ]);
+  assert.deepEqual(plan.cutNow, ["a", "d"]);
+  assert.deepEqual(plan.waitFor, ["b"]);
+});
+
+test("normalisation générique depuis les exposes Zigbee2MQTT", () => {
+  const exposes = [
+    { type: "binary", property: "contact", access: 1 },
+    { type: "numeric", property: "battery", unit: "%", access: 1 },
+    { type: "switch", features: [{ type: "binary", property: "state", access: 7 }] },
+  ];
+  const caps = capabilitiesFromExposes(exposes);
+  assert.deepEqual(caps.map((c) => [c.name, c.type, c.access]), [
+    ["contact", "binary", "read"],
+    ["battery", "numeric", "read"],
+    ["state", "binary", "read_write"],
+  ]);
+  assert.deepEqual(normalizeReadings({ contact: false, battery: 87, linkquality: 120 }, caps), { contact: false, battery: 87 });
 });

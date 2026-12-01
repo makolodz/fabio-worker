@@ -32,3 +32,23 @@ Tout ce que le worker envoie est marqué **simulé** tant que `SIMULATED=true`.
 3. **Vérifier avec le vrai matériel** (ce sont des hypothèses, voir `src/logic.ts`) : noms des champs Zigbee2MQTT (`power`, `state`, `occupancy`, `pm25`…), seuil `RUNNING_W`, seuils d'alerte.
 
 Tests de la logique : `pnpm test`.
+
+## Terminal : ordres, fermeture, robustesse
+
+- **Ordres du back-office** (relevés toutes les 3 s) : allumer / éteindre une prise sur demande du
+  fabmanager, ouvrir l'appairage Zigbee (`permit_join`, 2 min). Compte rendu renvoyé à l'API.
+- **Fermeture planifiée** (réglée dans le back-office, gardée en cache dans `cache/closure.json`) :
+  chaque jour à l'heure dite, toutes les prises sont coupées, sauf celles des machines en marche,
+  coupées dès qu'elles s'arrêtent. Elle s'applique même sans Internet.
+- **File locale** (`cache/queue.json`) : si l'API est injoignable, mesures, états et alertes sont gardés
+  dans l'ordre avec leur heure d'origine, puis renvoyés au retour de la connexion.
+- **Battement de cœur** toutes les 30 s : le back-office affiche le terminal en ligne / hors ligne.
+- **Prise en charge générique** : le worker lit `zigbee2mqtt/bridge/devices`, déduit les capacités de
+  chaque appareil de ses `exposes` et normalise ses messages; un nouveau capteur apparaît dans le
+  back-office (Terminal & capteurs) sans changer le code, et se suit en un clic.
+- Le terminal s'authentifie auprès de l'API avec son jeton (`WORKER_API_TOKEN`). Sur le vrai Pi,
+  Mosquitto doit exiger un identifiant (`MQTT_USERNAME` / `MQTT_PASSWORD`) et ne pas être exposé
+  sur Internet.
+
+Émulateur : `door open|close` pilote un capteur d'ouverture qui n'apparaît qu'après un appairage
+(pour démontrer la prise en charge générique).
