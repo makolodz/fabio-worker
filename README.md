@@ -2,11 +2,11 @@
 
 Le programme qui tourne sur le Raspberry Pi du fablab. Il lit les capteurs Zigbee, applique les règles de sécurité **sans IA**, exécute les ordres du fabmanager et rapporte tout à l'API du back-office. Il continue de protéger l'atelier quand Internet tombe.
 
+> **Étape du parcours :** BUT MMI, 3e année (semestre 5, novembre-décembre 2026), en parallèle de mon alternance. SAÉ « IoT connecté » de l'IUT Clermont Auvergne, réalisée en solo en trois semaines.
+
 ## Le projet Fabio
 
 Fabio est le compagnon d'un fablab. Des capteurs Zigbee (prises qui mesurent la puissance, radar de présence, qualité de l'air, température) remontent leurs mesures à un Raspberry Pi, qui les transmet à une API. Les makers suivent l'atelier depuis leur téléphone, et le fabmanager le pilote depuis un back-office web.
-
-SAÉ « IoT connecté » du BUT MMI 3 (IUT Clermont Auvergne), réalisée **en solo en trois semaines**.
 
 | Dépôt | Rôle | Stack |
 |---|---|---|
